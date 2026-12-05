@@ -27,6 +27,7 @@
   <a href="#what-you-get">What you get</a> ·
   <a href="#usage">Usage</a> ·
   <a href="#the-store-tab">Store tab</a> ·
+  <a href="#the-upgrade-tab">Upgrade tab</a> ·
   <a href="#how-it-edits-your-config">How it edits</a> ·
   <a href="#develop">Develop</a>
   <br/>
@@ -171,10 +172,11 @@ Development builds (`nixtui --version` says `dev`) never check.
 | **Add in one key** | `enter` on a result, pick a list, done. The package is written into `modules/packages.nix`; nothing is installed behind your back. |
 | **Size first** | `ctrl+g` on a result asks cache.nixos.org for its size, its size with dependencies, and the **real download** — minus what you already have. |
 | **Installed** | Every entry in your package lists. `x` removes one, `e` jumps to it in the editor. |
-| **Store** | Per package: size, closure, copies and versions kept in the store, stale bytes, and what keeps old copies alive. |
+| **Store** | Per package: size, closure, copies and versions kept in the store, stale bytes, and what keeps old copies alive. `c` cleans: garbage collection, old generations, stray `result` links, each priced before it runs. |
 | **Edit anything** | A built-in editor for the whole flake repo, with a `nix` syntax check on save. |
 | **Format** | `nixfmt` is bundled. Format the buffer, a file, or the whole repo. |
 | **Changes** | The git diff, a dry build, commit, `nix flake update`, rollback. |
+| **Upgrade** | NixOS release, flake inputs, kernel series, NVIDIA driver and Flatpak apps in one place, with a preview of every version that will change. |
 | **Apply** | `ctrl+a` from any screen syncs to `/etc/nixos` and runs `nixos-rebuild switch --flake`. |
 | **One-liners** | `nixtui add ripgrep -c cliAndCore --apply` — add and rebuild from a script. |
 
@@ -191,8 +193,10 @@ nixtui remove ripgrep                   remove a package
 nixtui list                             show the lists and their entries
 nixtui store                            sizes, copies and stale versions
 nixtui info firefox                     size before installing
+nixtui clean [--run KEY]                what a GC and old generations would free; run one
 nixtui fmt [--check] [files…]           format .nix files
 nixtui apply                            sync to the live flake and switch
+nixtui upgrade [--preview]              what can be upgraded (and what applying would change)
 nixtui update [--check]                 look for a newer release and update
 nixtui --version
 ```
@@ -215,6 +219,8 @@ nixtui --version
 | `ctrl+s` · `ctrl+f` · `esc` (editor) | save · format · close |
 | `b` `c` `F` `u` `R` `r` (Changes) | dry build · commit · format all · flake update · rollback · refresh |
 | `s` · `enter` · `r` (Store) | sort · every copy and its GC roots · rescan |
+| `c` (Store) | clean: choose an option, `enter` to review, `y` to run |
+| `enter` `U` `p` `r` (Upgrade) | upgrade the row · update all inputs · preview · recheck |
 | `ctrl+a` | apply (rebuild) |
 
 ---
@@ -239,6 +245,50 @@ free it.
 
 Auxiliary derivations that share a name (`bottles-63.2-init`,
 `ripgrep-15.2.0-vendor-staging`) are not counted as versions of the package.
+
+### Cleaning
+
+`c` opens the cleaning options, each with how much it frees:
+
+| Option | Runs |
+|---|---|
+| **Collect garbage** | `nix-store --gc` — store paths nothing uses; every generation stays. |
+| **Keep the last 5 system generations** | deletes older system generations and old user-profile generations, refreshes the boot menu, collects. |
+| **System generations older than 14 days** | `--delete-generations 14d` (keeps the one active at the cut-off), boot menu, collect. Shown only when it removes something. |
+| **All old generations** | everything but the current generation — no rollback afterwards. |
+| **Build result links** | removes `result` symlinks left by `nix build` that keep outputs alive, then collects. |
+| **Optimise** | `nix-store --optimise` — hard-links identical files. |
+
+The estimate follows the garbage collector's own rule: nixtui reads the GC
+roots, takes the closure of what would remain (plus the `.drv` closures that
+`keep-derivations` keeps) and sums the size of everything else. `enter` shows the
+links that will be deleted and the exact commands; `y` runs them in your
+terminal, where `sudo` asks for your password, and prints the free space before
+and after. `nixtui clean` prints the same table; `nixtui clean --run recommended`
+runs one option after a confirmation.
+
+---
+
+## The Upgrade tab
+
+One row per thing that can be upgraded, checked when you open the tab:
+
+| Row | What it shows | `enter` |
+|---|---|---|
+| **NixOS release** | Your channel, its end of support, and whether a newer stable release exists (asked of channels.nixos.org). | Pick a release or `nixos-unstable`. `flake.nix` is rewritten (inputs on the matching `release-YY.MM` branch, like home-manager, move with it) and `nix flake lock` re-locks only those inputs. |
+| **Flake inputs** | Each input's locked revision and age; older than 30 days is highlighted. Apps and everything else from nixpkgs move forward here. | `nix flake update <input>`. `U` updates all. |
+| **Kernel** | `boot.kernelPackages` and its version, with the version of every common series. | Rewrite `boot.kernelPackages = pkgs.<series>;`. |
+| **NVIDIA driver** | The configured driver, every `nvidiaPackages` variant for your kernel, and the newest release on download.nvidia.com. | Switch `hardware.nvidia.package` to a nixpkgs variant, or **pin** a release nixpkgs doesn't have yet: nixtui fetches the installers and NVIDIA's GitHub sources and writes a `mkDriver { … }` block with their hashes. |
+| **Flatpak apps** | Pending `flatpak` updates (only if Flatpak is installed). | Runs `flatpak update` in your terminal. |
+
+Versions come from `nix eval` of your configuration, so nothing is built to
+show them. `p` previews what applying would change against the running system:
+an exact `nix store diff-closures` when the new system is already built,
+otherwise the version changes found in a dry run, with the download size.
+
+Every change edits only the working copy. Review it in Changes, then apply
+with `ctrl+a`. `system.stateVersion` is never touched; after a release or
+kernel change, reboot.
 
 ---
 

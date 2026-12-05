@@ -207,3 +207,25 @@ func TestFormattedLayout(t *testing.T) {
 		t.Fatal("curl lost")
 	}
 }
+
+func TestAddCategory(t *testing.T) {
+	f, err := LoadPkgFile("testdata/packages.nix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.AddCategory("media"); err != nil {
+		t.Fatal(err)
+	}
+	if f.cat("media") == nil {
+		t.Fatal("media not parsed")
+	}
+	if err := f.Add("media", "zzz-new"); err != nil {
+		t.Fatal(err)
+	}
+	if c, _ := f.Find("zzz-new"); c == nil || c.Name != "media" {
+		t.Fatal("zzz-new not in media")
+	}
+	if f.AddCategory("media") == nil || f.AddCategory("bad name") == nil {
+		t.Fatal("expected errors")
+	}
+}

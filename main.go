@@ -22,8 +22,11 @@ Usage:
   nixtui list                         show package lists and their entries
   nixtui store                        size of every package, versions kept in the store
   nixtui info <attr>                  size of a package before installing it (binary cache)
+  nixtui clean [--run KEY [--yes]]    what garbage collection and old generations would free; run one
   nixtui fmt [--check] [files...]     format .nix files with the bundled nixfmt
   nixtui apply                        sync to the live flake and nixos-rebuild switch
+  nixtui upgrade [--preview]          NixOS release, flake inputs, kernel, NVIDIA driver, Flatpak:
+                                      what can be upgraded (--preview: what applying would change)
   nixtui update [--check]             check for a newer release and update this binary
   nixtui --version
 
@@ -79,10 +82,14 @@ func main() {
 		err = cliStore(cfg)
 	case "info":
 		err = cliInfo(cfg, args[1:])
+	case "clean", "gc":
+		err = cliClean(args[1:])
 	case "fmt", "format":
 		err = cliFmt(cfg, args[1:])
 	case "apply":
 		err = cliApply(cfg)
+	case "upgrade", "upgrades":
+		err = cliUpgrade(cfg, args[1:])
 	case "version":
 		printVersion()
 	case "update":

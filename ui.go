@@ -25,9 +25,10 @@ const (
 	tabFiles
 	tabChanges
 	tabStore
+	tabUpgrade
 )
 
-var tabNames = []string{"Search", "Installed", "Files", "Changes", "Store"}
+var tabNames = []string{"Search", "Installed", "Files", "Changes", "Store", "Upgrade"}
 
 var (
 	// Brand palette: teal for structure, green for selection and success,
@@ -115,9 +116,11 @@ type model struct {
 	instCur int
 	instOff int
 
-	picking bool
-	pickPkg string
-	pickCur int
+	picking   bool
+	pickPkg   string
+	pickCur   int
+	pickNew   bool // typing a name for a new list
+	listInput textinput.Model
 
 	files   []string
 	fileCur int
@@ -147,6 +150,22 @@ type model struct {
 
 	info map[string]string // attr -> size line from the binary cache
 
+	upg        *UpgradeReport
+	upgBusy    bool
+	upgCur     int
+	upgChoose  []upgChoice // non-nil while picking a target
+	upgChKind  string
+	upgChTitle string
+	upgChCur   int
+	upgNote    string // output of the last upgrade action
+
+	cleanOpen    bool
+	cleanRep     *CleanReport
+	cleanBusy    bool
+	cleanErr     string
+	cleanCur     int
+	cleanConfirm bool
+
 	update string // newer release version, when one is known
 
 	busy  string
@@ -171,6 +190,10 @@ func newModel(cfg Config) model {
 	ci.Prompt = "commit message: "
 	ci.CharLimit = 200
 
+	li := textinput.New()
+	li.Prompt = "new list name: "
+	li.CharLimit = 60
+
 	sp := spinner.New()
 	sp.Spinner = spinner.Dot
 
@@ -181,7 +204,7 @@ func newModel(cfg Config) model {
 	ta.Prompt = ""
 
 	m := model{
-		cfg: cfg, input: in, commitInput: ci, spin: sp, editor: ta,
+		cfg: cfg, input: in, commitInput: ci, listInput: li, spin: sp, editor: ta,
 		loading: true, vp: viewport.New(80, 20),
 		storeRoots: map[string][]string{}, info: map[string]string{}, storeDirty: true,
 	}
@@ -336,6 +359,32 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.say(fmt.Sprintf("store scanned: %d packages", len(msg.rep.Pkgs)))
 		return m, nil
 
+	case upgScanMsg:
+		m.upgBusy = false
+		m.upg = msg.rep
+		if n := len(m.upgRows()); m.upgCur >= n {
+			m.upgCur = max(0, n-1)
+		}
+		return m, nil
+
+	case upgDoneMsg:
+		return m.handleUpgDone(msg)
+
+	case cleanScanMsg:
+		m.cleanBusy = false
+		if msg.err != nil {
+			m.cleanErr = msg.err.Error()
+			return m, nil
+		}
+		m.cleanRep = msg.rep
+		if m.cleanCur >= len(msg.rep.Options) {
+			m.cleanCur = 0
+		}
+		return m, nil
+
+	case cleanDoneMsg:
+		return m.handleCleanDone(msg)
+
 	case rootsMsg:
 		m.storeRoots[msg.path] = msg.roots
 		return m, nil
@@ -372,6 +421,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.editor, cmd = m.editor.Update(msg)
 	case m.committing:
 		m.commitInput, cmd = m.commitInput.Update(msg)
+	case m.pickNew:
+		m.listInput, cmd = m.listInput.Update(msg)
 	case m.tab == tabSearch:
 		m.input, cmd = m.input.Update(msg)
 	}
@@ -413,6 +464,8 @@ func (m model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.keyFiles(msg)
 	case tabStore:
 		return m.keyStore(msg)
+	case tabUpgrade:
+		return m.keyUpgrade(msg)
 	default:
 		return m.keyChanges(msg)
 	}
@@ -430,6 +483,9 @@ func (m *model) setTab(t tab) tea.Cmd {
 	}
 	if t == tabStore && (m.storeRep == nil || m.storeDirty) && !m.storeBusy {
 		return m.startStoreScan()
+	}
+	if t == tabUpgrade && m.upg == nil && !m.upgBusy {
+		return m.startUpgScan()
 	}
 	return nil
 }
@@ -490,6 +546,26 @@ func (m model) keySearch(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		return m.beginInstall(m.results[m.cur].Attr)
+	case "ctrl+d":
+		if len(m.results) == 0 {
+			return m, nil
+		}
+		attr := m.results[m.cur].Attr
+		if c, _ := m.installedIn(attr); c == "" {
+			m.fail(attr + " is not in your config")
+			return m, nil
+		}
+		if err := m.pf.Remove(attr); err != nil {
+			m.fail(err.Error())
+			return m, nil
+		}
+		if err := m.pf.Save(); err != nil {
+			m.fail("save failed: " + err.Error())
+			return m, nil
+		}
+		m.reloadPkgFile()
+		m.say("removed " + attr + " — ctrl+a to apply")
+		return m, m.refreshChangesCmd()
 	case "ctrl+g":
 		if len(m.results) == 0 {
 			return m, nil
@@ -527,10 +603,8 @@ func (m model) beginInstall(attr string) (tea.Model, tea.Cmd) {
 	switch len(m.pf.Cats) {
 	case 0:
 		m.fail("no package lists found in " + m.cfg.PkgFile)
-	case 1:
-		return m.doAdd(m.pf.Cats[0].Name, attr), nil
 	default:
-		m.picking, m.pickPkg, m.pickCur = true, attr, 0
+		m.picking, m.pickPkg, m.pickCur, m.pickNew = true, attr, 0, false
 	}
 	return m, nil
 }
@@ -551,7 +625,31 @@ func (m model) doAdd(cat, attr string) model {
 
 func (m model) keyPicker(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	n := len(m.pf.Cats)
+	if m.pickNew {
+		switch msg.String() {
+		case "esc":
+			m.pickNew = false
+		case "enter":
+			name := strings.TrimSpace(m.listInput.Value())
+			if err := m.pf.AddCategory(name); err != nil {
+				m.fail(err.Error())
+				return m, nil
+			}
+			m.pickNew, m.picking = false, false
+			m = m.doAdd(name, m.pickPkg) // doAdd saves both changes
+			return m, m.refreshChangesCmd()
+		default:
+			var cmd tea.Cmd
+			m.listInput, cmd = m.listInput.Update(msg)
+			return m, cmd
+		}
+		return m, nil
+	}
 	switch msg.String() {
+	case "n":
+		m.pickNew = true
+		m.listInput.SetValue("")
+		return m, m.listInput.Focus()
 	case "esc", "q":
 		m.picking = false
 	case "up", "k":
@@ -925,6 +1023,8 @@ func (m model) View() string {
 			body = m.viewFiles()
 		case tabStore:
 			body = m.viewStore()
+		case tabUpgrade:
+			body = m.viewUpgrade()
 		default:
 			body = m.viewChanges()
 		}
@@ -981,23 +1081,36 @@ func (m model) viewHints() string {
 	switch {
 	case m.editing:
 		hs = []string{k("ctrl+s", "save"), k("ctrl+f", "format"), k("esc", "close")}
+	case m.picking && m.pickNew:
+		hs = []string{k("enter", "create and add"), k("esc", "back")}
 	case m.picking:
-		hs = []string{k("↑↓", "choose list"), k("enter", "add"), k("esc", "cancel")}
+		hs = []string{k("↑↓", "choose list"), k("enter", "add"), k("n", "new list"), k("esc", "cancel")}
 	case m.committing:
 		hs = []string{k("enter", "commit"), k("esc", "cancel")}
 	default:
 		switch m.tab {
 		case tabSearch:
-			hs = []string{k("↑↓", "select"), k("enter", "add to config"), k("ctrl+g", "size"), k("esc", "clear")}
+			hs = []string{k("↑↓", "select"), k("enter", "add to config"), k("ctrl+d", "remove"), k("ctrl+g", "size"), k("esc", "clear")}
 		case tabInstalled:
 			hs = []string{k("↑↓", "select"), k("x", "remove"), k("e", "edit file")}
 		case tabFiles:
 			hs = []string{k("↑↓", "select"), k("enter", "edit"), k("f", "format")}
 		case tabStore:
-			if m.storeDetail {
+			switch {
+			case m.cleanOpen && m.cleanConfirm:
+				hs = []string{k("y", "run"), k("esc", "back")}
+			case m.cleanOpen:
+				hs = []string{k("↑↓", "choose"), k("enter", "review"), k("r", "remeasure"), k("esc", "close")}
+			case m.storeDetail:
 				hs = []string{k("esc", "back")}
+			default:
+				hs = []string{k("↑↓", "select"), k("s", "sort: "+sortLabels[m.storeSort]), k("enter", "details"), k("c", "clean"), k("r", "rescan")}
+			}
+		case tabUpgrade:
+			if m.upgChoose != nil {
+				hs = []string{k("↑↓", "choose"), k("enter", "select"), k("esc", "back")}
 			} else {
-				hs = []string{k("↑↓", "select"), k("s", "sort: "+sortLabels[m.storeSort]), k("enter", "details"), k("r", "rescan")}
+				hs = []string{k("↑↓", "select"), k("enter", "upgrade"), k("U", "update all inputs"), k("p", "preview"), k("r", "recheck")}
 			}
 		default:
 			hs = []string{k("b", "dry build"), k("c", "commit"), k("F", "format"), k("u", "update"), k("R", "rollback"), k("r", "refresh")}
@@ -1089,6 +1202,9 @@ func (m model) viewPicker() string {
 			b.WriteString("  " + line + "\n")
 		}
 	}
+	if m.pickNew {
+		b.WriteString("\n" + m.listInput.View() + "\n")
+	}
 	return b.String()
 }
 
@@ -1161,6 +1277,16 @@ func (m model) sortedStore() []PkgStore {
 }
 
 func (m model) keyStore(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.cleanOpen {
+		return m.keyClean(msg)
+	}
+	if msg.String() == "c" {
+		m.cleanOpen, m.cleanConfirm = true, false
+		if m.cleanRep == nil && !m.cleanBusy {
+			return m, m.startCleanScan()
+		}
+		return m, nil
+	}
 	if m.storeDetail {
 		switch msg.String() {
 		case "esc", "enter", "q", "backspace":
@@ -1207,6 +1333,9 @@ func (m model) keyStore(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m model) viewStore() string {
+	if m.cleanOpen {
+		return m.viewClean()
+	}
 	if m.storeDetail {
 		return m.viewStoreDetail()
 	}

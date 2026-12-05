@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -190,6 +191,10 @@ func listSizes(args ...string) (map[string]int64, error) {
 	cmd := exec.Command("nix", append([]string{"path-info", "-s"}, args...)...)
 	b, err := cmd.Output()
 	if err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) && len(ee.Stderr) > 0 {
+			return nil, fmt.Errorf("%w: %s", err, lastLines(strings.TrimSpace(string(ee.Stderr)), 3))
+		}
 		return nil, err
 	}
 	m := map[string]int64{}
@@ -320,7 +325,6 @@ func ScanStore(cfg Config, attrs []string) (*StoreReport, error) {
 	}
 
 	// Gather every path whose size we need in one go.
-	var wanted []string
 	pkgs := make([]PkgStore, 0, len(attrs))
 	for _, a := range attrs {
 		r, ok := res[a]
@@ -345,7 +349,6 @@ func ScanStore(cfg Config, attrs []string) (*StoreReport, error) {
 			for _, sp := range paths {
 				p.Copies = append(p.Copies, StoreCopy{Path: sp, Version: ver, InSystem: hasKey(sysSizes, sp)})
 				seen[ver] = true
-				wanted = append(wanted, sp)
 			}
 		}
 		p.Versions = len(seen)

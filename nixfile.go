@@ -183,6 +183,32 @@ func (f *PkgFile) Add(catName, attr string) error {
 	return nil
 }
 
+// AddCategory appends an empty `name = with pkgs; [ ];` list after the last
+// existing one, using that list's indentation and `with pkgs;` style.
+func (f *PkgFile) AddCategory(name string) error {
+	name = strings.TrimSpace(name)
+	if !regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_'-]*$`).MatchString(name) {
+		return fmt.Errorf("%q is not a valid list name", name)
+	}
+	if f.cat(name) != nil {
+		return fmt.Errorf("list %q already exists", name)
+	}
+	if len(f.Cats) == 0 {
+		return fmt.Errorf("no existing package list to model the new one on")
+	}
+	last := f.Cats[len(f.Cats)-1]
+	m := reCatStart.FindStringSubmatch(f.Lines[last.Start])
+	with := ""
+	if last.WithPkgs {
+		with = "with pkgs; "
+	}
+	block := []string{"", m[1] + name + " = " + with + "[", m[1] + "];"}
+	at := last.End + 1
+	f.Lines = append(f.Lines[:at], append(block, f.Lines[at:]...)...)
+	f.parse()
+	return nil
+}
+
 // Remove deletes attr from whichever list holds it. Parenthesised entries
 // can't be removed here; edit the file for those.
 func (f *PkgFile) Remove(attr string) error {
